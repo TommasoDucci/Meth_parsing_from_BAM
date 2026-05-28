@@ -1,0 +1,236 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from meth_parser import Interval_infos, Meth_metrics
+from itertools import product
+import warnings
+from itertools import chain
+
+
+
+def binarize(mat, thr=217):
+    # 1 = coperto e metilato, 0 = non coperto o non metilato
+    return ((mat != 0) & (mat != 256) & (mat >= thr)).astype(np.uint8)
+
+
+def compute_beta(mat):
+    # 256 = valore 0 encodato per sparse matrix, lo riportiamo a 0
+    mat_f = mat.copy().astype(float)
+    mat_f[mat_f == 256] = 0
+    cov   = (mat != 0).sum(axis=0)
+    return np.where(cov > 0, mat_f.sum(axis=0) / (cov * 255), np.nan)
+
+
+# ── epiallele frequency panel ─────────────────────────────────────────────
+def epiallele_freqs(mat,thr):
+    mat = mat[(mat != 0).all(axis = 1),:]
+    binary = ((mat != 256) & (mat >= thr)).astype(np.uint8)
+    obs_epi, counts = np.unique(binary, axis=0, return_counts=True)
+    epialleles = list(product([0, 1], repeat=mat.shape[1]))
+
+    ordered_counts = []
+    for epi in epialleles:
+        match = np.where((obs_epi == np.array(epi)).all(axis=1))[0]
+        if len(match) > 0:
+            ordered_counts.append(counts[match[0]])
+        else:
+            ordered_counts.append(0)
+    
+    cov = mat.shape[0]
+    
+    return ordered_counts, cov, epialleles
+
+def scatter_reads(ax, binary, mat, positions, y_offset, meth_color, unmeth_color):
+    # ordina le righe per pattern così read simili sono adiacenti
+    order   = np.lexsort(binary.T[::-1])
+    binary  = binary[order]
+    covered = (mat[order] != 0)
+
+    rows, cols = np.nonzero(covered)
+    if len(rows) == 0:
+        return mat.shape[0]
+
+    is_meth = binary[rows, cols].astype(bool)
+    ax.scatter(positions[cols[ is_meth]],  rows[ is_meth] + y_offset,
+               c=meth_color,  s=6, marker='o', linewidths=0, zorder=2)
+    ax.scatter(positions[cols[~is_meth]], rows[~is_meth] + y_offset,
+               c=unmeth_color, s=3, marker='o', linewidths=0, zorder=2)
+    return mat.shape[0]
+
+
+def plot_methylation(case: Interval_infos, thr=217, figsize=(14, 6), title=None, plot_epifreq=False, n_epialleles=10):
+
+    fwd = case.meth_fwd.toarray()
+    rev = case.meth_rev.toarray()
+    pos_fwd = np.array(case.pos_fwd)
+    pos_rev = np.array(case.pos_rev)
+
+    bin_fwd = binarize(fwd, thr)
+    bin_rev = binarize(rev, thr)
+
+    if plot_epifreq:
+        fig, (ax_reads, ax_beta, ax_epi) = plt.subplots(
+            3, 1, figsize=figsize,
+            gridspec_kw={'height_ratios': [3, 1, 2]}
+        )
+    else:
+        fig, (ax_reads, ax_beta) = plt.subplots(
+            2, 1, figsize=figsize,
+            gridspec_kw={'height_ratios': [3, 1]}
+        )
+
+    # ── per-read panel ──────────────────────────────────────────────────────
+    n_fwd = scatter_reads(ax_reads, bin_fwd, fwd, pos_fwd, 0,           '#1565C0', '#90CAF9')
+    gap   = 2
+    scatter_reads(ax_reads,         bin_rev, rev, pos_rev, n_fwd + gap, '#B71C1C', '#EF9A9A')
+
+    if n_fwd > 0 and rev.shape[0] > 0:
+        ax_reads.axhline(n_fwd + gap / 2, color='gray', lw=0.5, ls='--')
+
+    ax_reads.set_ylabel('Reads')
+    ax_reads.set_yticks([])
+    ax_reads.invert_yaxis()
+    if title:
+        ax_reads.set_title(title)
+
+    ax_reads.text(
+        0.01, 0.01, f'n={n_fwd + rev.shape[0]}',
+        transform=ax_reads.transAxes,
+        fontsize=8, va='bottom', ha='left',
+        bbox=dict(boxstyle='round', facecolor='white', alpha=0.6)
+    )
+
+    # ── beta panel ──────────────────────────────────────────────────────────
+    beta_fwd = compute_beta(fwd)
+    beta_rev = compute_beta(rev)
+
+    if not np.all(np.isnan(beta_fwd)):
+        ax_beta.plot(pos_fwd, beta_fwd, color='#1565C0', lw=1.5, label='fwd')
+    if not np.all(np.isnan(beta_rev)):
+        ax_beta.plot(pos_rev, beta_rev, color='#B71C1C', lw=1.5, label='rev')
+
+    ax_beta.set_ylim(0, 1)
+    ax_beta.set_ylabel('Beta')
+    ax_beta.set_xlabel('Genomic position')
+    ax_beta.ticklabel_format(useOffset=False, style='plain')
+    ax_reads.ticklabel_format(useOffset=False, style='plain')
+    ax_beta.legend(fontsize=8)
+
+    # ── epiallele panel ──────────────────────────────────────────────────────
+    if plot_epifreq and not case.cg_only:
+        raise ValueError('Cannot compute aggregated entropy outside CG context')
+    elif plot_epifreq:
+
+        counts_fwd, cov_fwd, epialleles_fwd = epiallele_freqs(fwd, thr)
+        counts_rev, cov_rev, epialleles_rev = epiallele_freqs(rev, thr)
+
+        
+        combined = np.array(counts_fwd) + np.array(counts_rev)
+        total_cov = cov_fwd + cov_rev
+        epialleles = epialleles_fwd
+    
+
+        freqs = combined / total_cov if total_cov > 0 else combined.astype(float)
+
+        nonzero_idx = np.where(freqs > 0)[0]
+        top_idx    = nonzero_idx[np.argsort(freqs[nonzero_idx])[::-1][:n_epialleles]]
+        top_freqs  = freqs[top_idx]
+        top_labels = [''.join(map(str, epialleles[i])) for i in top_idx]
+
+        y_pos = np.arange(len(top_freqs))
+        bars  = ax_epi.barh(y_pos, top_freqs, color="#C6F643", height=0.6)
+        ax_epi.invert_yaxis()
+        ax_epi.set_yticks([])
+        ax_epi.set_xlabel('Frequency')
+        ax_epi.set_ylabel('Epialleles')
+
+        x_max = top_freqs[0] if len(top_freqs) > 0 else 1
+        for bar, label in zip(bars, top_labels):
+            ax_epi.text(
+                x_max * 0.01, bar.get_y() + bar.get_height() / 2,
+                label, va='center', ha='left', fontsize=7,
+                color='black', fontfamily='monospace'
+            )
+
+    plt.tight_layout()
+    return fig
+
+def plot_1v1_methylation(case_metrics: Meth_metrics, control_metrics: Meth_metrics, filter_beta=None, filter_entr=None, keys=None, labels=None, thr=217, figsize=(14, 6), title=None, plot_entropy=True, paginate=False, page_size=20, point_mask = None):
+
+    if keys is None:
+        keys = list(case_metrics.parsing_res.keys())
+    if labels is None:
+        labels = keys
+
+    case_betas    = []
+    control_betas = []
+    case_entrs    = []
+    control_entrs = []
+    valid_labels  = []
+
+    for key, label in zip(keys, labels):
+        case    = case_metrics.parsing_res[key]
+        control = control_metrics.parsing_res[key]
+
+        if not (case.cg_only and control.cg_only):
+            warnings.warn(
+                f'Region {key} skipped: 1v1 representation supported only for CG context data.',
+                RuntimeWarning
+            )
+            continue
+
+        c_beta, _, c_entr, _ = case._get_whole_interval_signatures(entropy=plot_entropy, thr=thr)
+        k_beta, _, k_entr, _ = control._get_whole_interval_signatures(entropy=plot_entropy, thr=thr)
+
+        case_betas.append(c_beta)
+        control_betas.append(k_beta)
+        case_entrs.append(c_entr)
+        control_entrs.append(k_entr)
+        valid_labels.append(label)
+
+    case_betas    = np.array(case_betas,    dtype=float)
+    control_betas = np.array(control_betas, dtype=float)
+    case_entrs    = np.array(case_entrs,    dtype=float)
+    control_entrs = np.array(control_entrs, dtype=float)
+
+    def _scatter_panel(ax, x_ctrl, y_case, color, ylabel, page, n_pages, point_mask=None):
+        colors = np.full(len(x_ctrl), color, dtype=object)
+        if point_mask is not None:
+            diff = np.abs(x_ctrl - y_case)
+            colors[diff <= point_mask] = 'grey'
+
+        ax.scatter(x_ctrl, y_case, c=colors, s=60, zorder=3)
+        ax.plot([0, 1], [0, 1], color='black', lw=1, ls='--', zorder=1)
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
+        ax.set_xlabel('Control beta' if ylabel == 'Case beta' else 'Control entropy')
+        ax.set_ylabel(ylabel)
+        page_title = f'{title} ({page}/{n_pages})' if title else f'Page {page}/{n_pages}'
+        ax.set_title(page_title)
+        
+
+    def _plot_chunk(cb, kb, ce, ke, page, n_pages):
+        n_panels = 2 if plot_entropy else 1
+        fig, axes = plt.subplots(n_panels, 1, figsize=figsize, squeeze=False)
+        _scatter_panel(axes[0, 0], kb, cb, '#2E7D32', 'Case beta', page, n_pages, point_mask)
+        if plot_entropy:
+            _scatter_panel(axes[1, 0], ke, ce, '#6A1B9A', 'Case entropy', page, n_pages, point_mask)
+        plt.tight_layout()
+        return fig
+
+    # ── paginazione ───────────────────────────────────────────────────────────
+    n       = len(valid_labels)
+    n_pages = max(1, int(np.ceil(n / page_size))) if paginate else 1
+    figs    = []
+
+    
+    for p in range(n_pages):
+        sl = slice(p * page_size, (p + 1) * page_size) if paginate else slice(None)
+        fig = _plot_chunk(
+                    case_betas[sl], control_betas[sl],
+                    case_entrs[sl], control_entrs[sl],
+                    p + 1, n_pages
+                )
+        figs.append(fig)
+
+    return figs if len(figs) > 1 else figs[0], case_betas, control_betas, valid_labels
