@@ -5,6 +5,12 @@ from scipy.sparse import coo_matrix, save_npz, vstack
 from dataclasses import dataclass
 
 
+def filter_by_overlap(meth_mat, overlap_thr=0.5):
+    # tiene solo i reads che coprono almeno overlap_thr della lunghezza dell'intervallo
+    cov_frac = np.sum(meth_mat != 0, axis=1) / meth_mat.shape[1]
+    return meth_mat[cov_frac >= overlap_thr]
+
+
 def compute_entropy(mat, thr):
 
     binary_mat = (mat >= thr) & (mat != 256)
@@ -112,10 +118,11 @@ class Interval_infos:
             
             return epi_freqs_fwd, epi_freqs_rev
     
-    def _get_whole_interval_signatures(self, entropy = True, thr = 217):
+    def _get_whole_interval_signatures(self, entropy = True, thr = 217, overlap_thr = 0.5):
         if not self.cg_only:
             raise ValueError('Aggregated statistics can be computed only for CG context data')
         meth_mat = np.concatenate([self.meth_fwd.toarray(), self.meth_rev.toarray()], axis=0)
+        meth_mat = filter_by_overlap(meth_mat, overlap_thr)
 
         beta_matrix = meth_mat.copy()
         beta_matrix[beta_matrix == 256] = 0
@@ -127,10 +134,24 @@ class Interval_infos:
         if entropy:
             entr = compute_entropy(meth_mat,thr)
             cov_entr = np.sum((meth_mat != 0).all(axis=1))
-            
+
             return avg_beta,cov,entr,cov_entr
         else:
             return avg_beta,cov,None,None
+
+    def _get_read_betas(self, thr = 217, overlap_thr = 0.5):
+        # beta medio per read sull'intervallo, per test caso vs controllo a livello di regione
+        if not self.cg_only:
+            raise ValueError('Aggregated statistics can be computed only for CG context data')
+        meth_mat = np.concatenate([self.meth_fwd.toarray(), self.meth_rev.toarray()], axis=0)  # (n_reads, n_pos)
+        meth_mat = filter_by_overlap(meth_mat, overlap_thr)
+
+        beta_matrix = meth_mat.copy().astype(float)
+        beta_matrix[beta_matrix == 256] = 0
+        read_cov   = np.sum(meth_mat != 0, axis=1)
+        read_betas = np.where(read_cov > 0, beta_matrix.sum(axis=1) / (read_cov * 255), np.nan)
+
+        return read_betas[~np.isnan(read_betas)]
 
 
 
