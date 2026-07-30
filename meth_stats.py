@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 
 
-def DMRs(case, control, correction = 'fdr_bh', keys = None, stat_thr = 0.05, meth_thr = 217, cov_thr = None, overlap_thr = 0.5):
+def DMRs(case, control, correction = 'fdr_bh', full_out = False ,keys = None, stat_thr = 0.05, meth_thr = 217, cov_thr = None, overlap_thr = 0.3):
 
     if keys is None:
         keys = list(case.parsing_res.keys())
@@ -30,6 +30,13 @@ def DMRs(case, control, correction = 'fdr_bh', keys = None, stat_thr = 0.05, met
 
         c_beta, c_cov, _, _ = case_int._get_whole_interval_signatures(entropy=False, thr=meth_thr, overlap_thr=overlap_thr)
         k_beta, k_cov, _, _ = control_int._get_whole_interval_signatures(entropy=False, thr=meth_thr, overlap_thr=overlap_thr)
+
+        if np.isnan(c_beta) or np.isnan(k_beta):
+            warnings.warn(
+                f'Region {key} skipped: no column with sufficient coverage in case or control.',
+                RuntimeWarning
+            )
+            continue
 
         if cov_thr is not None and min(c_cov, k_cov) < cov_thr:
             warnings.warn(
@@ -62,10 +69,16 @@ def DMRs(case, control, correction = 'fdr_bh', keys = None, stat_thr = 0.05, met
     case_covs     = np.array(case_covs,     dtype=float)
     control_covs  = np.array(control_covs,  dtype=float)
     pvalues       = np.array(pvalues,       dtype=float)
-
-    rejected, p_adj, _, _ = multipletests(pvalues, alpha=stat_thr, method=correction)
     delta_betas = case_betas - control_betas
+    
+    if correction is not None:
+        rejected, p_adj, _, _ = multipletests(pvalues, alpha=stat_thr, method=correction)
+    else:
+        rejected, p_adj = None, None
 
-    return delta_betas, case_covs, control_covs, valid_keys, rejected, p_adj, pvalues
+    if full_out:
+        return delta_betas, case_betas, control_betas, case_covs, control_covs, valid_keys, rejected, p_adj, pvalues
+    else:
+        return delta_betas, case_covs, control_covs, valid_keys, rejected, p_adj, pvalues
 
     

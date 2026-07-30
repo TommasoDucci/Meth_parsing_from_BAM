@@ -1,11 +1,13 @@
 import pysam
 import numpy as np
 import pandas as pd
+import psutil
 from scipy.sparse import coo_matrix, save_npz, vstack
 from dataclasses import dataclass
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 
 
-def filter_by_overlap(meth_mat, overlap_thr=0.5):
+def filter_by_overlap(meth_mat, overlap_thr=0.3):
     # tiene solo i reads che coprono almeno overlap_thr della lunghezza dell'intervallo
     cov_frac = np.sum(meth_mat != 0, axis=1) / meth_mat.shape[1]
     return meth_mat[cov_frac >= overlap_thr]
@@ -118,7 +120,7 @@ class Interval_infos:
             
             return epi_freqs_fwd, epi_freqs_rev
     
-    def _get_whole_interval_signatures(self, entropy = True, thr = 217, overlap_thr = 0.5):
+    def _get_whole_interval_signatures(self, entropy = True, thr = 217, overlap_thr = 0.3):
         if not self.cg_only:
             raise ValueError('Aggregated statistics can be computed only for CG context data')
         meth_mat = np.concatenate([self.meth_fwd.toarray(), self.meth_rev.toarray()], axis=0)
@@ -139,7 +141,7 @@ class Interval_infos:
         else:
             return avg_beta,cov,None,None
 
-    def _get_read_betas(self, thr = 217, overlap_thr = 0.5):
+    def _get_read_betas(self, thr = 217, overlap_thr = 0.3):
         # beta medio per read sull'intervallo, per test caso vs controllo a livello di regione
         if not self.cg_only:
             raise ValueError('Aggregated statistics can be computed only for CG context data')
@@ -217,7 +219,7 @@ def get_meth_from_intervals(bam_path, reference_path, intervals, CG_only = True)
     results = {}
 
     for _, interval in intervals.iterrows():
-        chrom = interval['chr']
+        chrom = _get_chrom(interval)
         start = int(interval['start'])
         end   = int(interval['end'])
 
@@ -333,3 +335,172 @@ class Meth_metrics:
                         tables_dict[interval_id].append(betas_df)
 
         return tables_dict
+
+
+# ── parallelizzazione a chunk sul bed per funzioni che prendono (case, control) Meth_metrics ──
+MAX_READS_PER_STRAND = 30  # limite empirico osservato per Nanopore su target adaptive sampling
+
+
+def _get_chrom(row):
+    try:
+        return row['chr']
+    except KeyError:
+        return row['chrom']
+
+def _n_cg_positions(reference_path, chrom, start, end, CG_only = True):
+    ref = pysam.Fastafile(reference_path)
+    seq = ref.fetch(chrom, start, end)
+    ref.close()
+
+    if CG_only:
+        return sum(1 for i, b in enumerate(seq) if b == 'C' and i + 1 < len(seq) and seq[i + 1] == 'G')
+    else:
+        return sum(1 for i, b in enumerate(seq) if b == 'C')
+
+def _make_chunks(intervals, reference_path, n_chunks, CG_only):
+    # costo stimato per intervallo ~ n_posizioni_CG * n_reads_max (fwd+rev)
+    costs = np.array([
+        _n_cg_positions(reference_path, _get_chrom(row), int(row['start']), int(row['end']), CG_only)
+        for _, row in intervals.iterrows()
+    ]) * (2 * MAX_READS_PER_STRAND)
+
+    order = np.argsort(costs)[::-1]  # dal più pesante al più leggero
+
+    chunk_ids   = [[] for _ in range(n_chunks)]
+    chunk_costs = np.zeros(n_chunks)
+
+    for idx in order:
+        target = np.argmin(chunk_costs)  # worker meno carico finora
+        chunk_ids[target].append(idx)
+        chunk_costs[target] += costs[idx]
+
+    return [intervals.iloc[ids] for ids in chunk_ids if len(ids) > 0]
+
+
+def parallelize_MethMetrics(fn, bam_path_case, bam_path_control, reference_path, intervals,
+                             CG_only = True, n_workers=4, ram_thr=85, fn_kwargs=None):
+    """Esegue fn(case, control) a chunk paralleli sul bed, accumulando i risultati grezzi per l'aggregate corrispondente."""
+
+    if fn_kwargs is None:
+        fn_kwargs = {}
+
+    chunks  = _make_chunks(intervals, reference_path, n_workers, CG_only)
+    results = []
+
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        pending = {}  # future -> (chunk_idx, 'case' | 'control')
+        parsed  = {}  # chunk_idx -> {'case': parsing_res, 'control': parsing_res}
+
+        for chunk_idx, chunk in enumerate(chunks):
+            while psutil.virtual_memory().percent > ram_thr and pending:
+                done, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    _consume_future(fut, pending, parsed, fn, fn_kwargs, results)
+
+            fut_case    = pool.submit(get_meth_from_intervals, bam_path_case, reference_path, chunk, CG_only)
+            fut_control = pool.submit(get_meth_from_intervals, bam_path_control, reference_path, chunk, CG_only)
+            pending[fut_case]    = (chunk_idx, 'case')
+            pending[fut_control] = (chunk_idx, 'control')
+
+        while pending:
+            done, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
+            for fut in done:
+                _consume_future(fut, pending, parsed, fn, fn_kwargs, results)
+
+    return results
+
+
+def _consume_future(fut, pending, parsed, fn, fn_kwargs, results):
+    chunk_idx, role = pending.pop(fut)
+    parsing_res = fut.result()
+
+    parsed.setdefault(chunk_idx, {})[role] = parsing_res
+
+    if 'case' in parsed[chunk_idx] and 'control' in parsed[chunk_idx]:
+        case_mm    = Meth_metrics(None, None)
+        control_mm = Meth_metrics(None, None)
+        case_mm.parsing_res    = parsed[chunk_idx]['case']
+        control_mm.parsing_res = parsed[chunk_idx]['control']
+
+        results.append(fn(case_mm, control_mm, **fn_kwargs))
+        del parsed[chunk_idx]
+
+def split_intervals(bed4,win_size,reference_path,CG_only = True):
+
+    reference = pysam.Fastafile(reference_path)
+    sliced = []
+    for _, interval in bed4.iterrows():
+        chrom = _get_chrom(interval)
+        start = interval['start']
+        end = interval['end']
+        name = interval['name']
+
+        seq = reference.fetch(chrom, start, end)
+        if CG_only:
+            fwd_mod_pos   = sorted(start + i for i, b in enumerate(seq)
+                                   if b == 'C' and i + 1 < len(seq) and seq[i+1] == 'G')
+            rev_mod_pos   = sorted(start + i for i, b in enumerate(seq)
+                                   if b == 'G' and i > 0 and seq[i-1] == 'C')
+        else:
+            fwd_mod_pos   = sorted(start + i for i, b in enumerate(seq)
+                                   if (b == 'C'))
+            rev_mod_pos   = sorted(start + i for i, b in enumerate(seq)
+                                   if (b == 'G'))
+        chunks = []
+        for p in range(0,max(len(fwd_mod_pos), len(rev_mod_pos)),win_size):
+            chunk = sorted(fwd_mod_pos[p:p+win_size] + rev_mod_pos[p:p+win_size])
+            chunks.append(chunk)
+
+        starts = []
+        ends = []
+        for c in chunks:
+            starts.append(c[0])
+            ends.append(c[-1])
+
+        labels = [str(name) + '_' + str(i) for i,c in enumerate(chunks)]
+
+        sliced_interval = pd.DataFrame({'chrom' : [chrom] * len(starts),
+                                        'start' : starts, 'end' : ends, 'name' : labels})
+        sliced.append(sliced_interval)
+
+    final_df = pd.concat(sliced, axis=0, ignore_index=True)
+
+    return  final_df
+
+
+def get_TMRS(annotated_bed, annotation_type, window=2000):
+    # annotated_bed: path al file (output di `bedtools intersect -wa -wb` tra bed4 e GTF) oppure DataFrame gia' caricato
+    cols = ['chr', 'start', 'end', 'names',
+            'gtf_chr', 'source', 'feature', 'gtf_start', 'gtf_end',
+            'score', 'strand', 'frame', 'attributes']
+    if isinstance(annotated_bed, pd.DataFrame):
+        annotated = annotated_bed.copy()
+        annotated.columns = cols
+    else:
+        annotated = pd.read_csv(annotated_bed, sep='\t', header=None, names=cols)
+
+    transcripts = annotated[annotated['feature'] == 'transcript'].copy()
+    transcripts['canonical'] = transcripts['attributes'].str.contains('Ensembl_canonical')
+
+    tss = np.where(transcripts['strand'] == '+', transcripts['gtf_start'], transcripts['gtf_end'])
+    transcripts['tss'] = tss
+
+    transcripts = transcripts.sort_values('canonical', ascending=False)
+    transcripts = transcripts.drop_duplicates(subset='names', keep='first')
+
+    if annotation_type == 'classic':
+        starts = np.maximum(transcripts['tss'] - window,0)
+        ends   = transcripts['tss'] + window 
+    elif annotation_type == 'upstream':
+        starts = np.maximum(transcripts['tss'] - window,0)
+        ends   = transcripts['tss']
+    elif annotation_type == 'downstream':
+        starts = transcripts['tss']
+        ends   = transcripts['tss'] + window
+
+    tmrs = pd.DataFrame({'chrom' : transcripts['gtf_chr'].values,
+                               'start' : starts.values,
+                               'end'   : ends.values,
+                               'name'  : transcripts['names'].values})
+
+    return tmrs

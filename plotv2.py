@@ -1,12 +1,10 @@
 import numpy as np
-import psutil
-import pysam
 import matplotlib.pyplot as plt
-from meth_parser import Interval_infos, Meth_metrics, filter_by_overlap, get_meth_from_intervals
+from meth_parser import Interval_infos, Meth_metrics, filter_by_overlap
 from itertools import product
 import warnings
 from itertools import chain
-from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+from statsmodels.stats.multitest import multipletests
 from meth_stats import DMRs
 
 
@@ -43,6 +41,9 @@ def epiallele_freqs(mat,thr):
     return ordered_counts, cov, epialleles
 
 def scatter_reads(ax, binary, mat, positions, y_offset, meth_color, unmeth_color):
+    if mat.shape[0] == 0 or mat.shape[1] == 0:
+        return mat.shape[0]
+
     # ordina le righe per pattern così read simili sono adiacenti
     order   = np.lexsort(binary.T[::-1])
     binary  = binary[order]
@@ -60,7 +61,7 @@ def scatter_reads(ax, binary, mat, positions, y_offset, meth_color, unmeth_color
     return mat.shape[0]
 
 
-def plot_methylation(case: Interval_infos, thr=217, figsize=(14, 6), title=None, plot_epifreq=False, n_epialleles=10, overlap_thr=0.5):
+def plot_methylation(case: Interval_infos, thr=217, figsize=(14, 6), title=None, plot_epifreq=False, n_epialleles=10, overlap_thr=0.3):
 
     fwd = case.meth_fwd.toarray()
     rev = case.meth_rev.toarray()
@@ -161,7 +162,7 @@ def plot_methylation(case: Interval_infos, thr=217, figsize=(14, 6), title=None,
     return fig
 
 def plot_1v1_methylation(case_metrics: Meth_metrics, control_metrics: Meth_metrics, filter_beta=None, filter_entr=None, keys=None,
-                         labels=None, thr=217, figsize=(14, 6), title=None, plot_entropy=True, paginate=False, page_size=20, point_mask = None, overlap_thr = 0.5):
+                         labels=None, thr=217, figsize=(14, 6), title=None, plot_entropy=True, paginate=False, page_size=20, point_mask = None, overlap_thr = 0.3):
 
     if keys is None:
         keys = list(case_metrics.parsing_res.keys())
@@ -243,7 +244,7 @@ def plot_1v1_methylation(case_metrics: Meth_metrics, control_metrics: Meth_metri
     return figs if len(figs) > 1 else figs[0], case_betas, control_betas, case_entrs, control_entrs, valid_labels
 
 
-def Deltabetas_vs_cov(case, control, keys = None, meth_thr = 217, overlap_thr = 0.5):
+def Deltabetas_vs_cov(case, control, keys = None, meth_thr = 217, overlap_thr = 0.3):
 
     if keys is None:
         keys = list(case.parsing_res.keys())
@@ -289,92 +290,9 @@ def Deltabetas_vs_cov(case, control, keys = None, meth_thr = 217, overlap_thr = 
     return fig, delta_betas, cov
 
 
-# ── wrapper parallelo per il parsing a chunk + funzioni di plot ────────────
-MAX_READS_PER_STRAND = 30  # limite empirico osservato per Nanopore su target adaptive sampling
-
-
-def _n_cg_positions(reference_path, chrom, start, end, CG_only = True):
-    ref = pysam.Fastafile(reference_path)
-    seq = ref.fetch(chrom, start, end)
-    ref.close()
-
-    if CG_only:
-        return sum(1 for i, b in enumerate(seq) if b == 'C' and i + 1 < len(seq) and seq[i + 1] == 'G')
-    else:
-        return sum(1 for i, b in enumerate(seq) if b == 'C')
-
-def _make_chunks(intervals, reference_path, n_chunks, CG_only):
-    # costo stimato per intervallo ~ n_posizioni_CG * n_reads_max (fwd+rev)
-    costs = np.array([
-        _n_cg_positions(reference_path, row['chr'], int(row['start']), int(row['end']), CG_only)
-        for _, row in intervals.iterrows()
-    ]) * (2 * MAX_READS_PER_STRAND)
-
-    order = np.argsort(costs)[::-1]  # dal più pesante al più leggero
-
-    chunk_ids   = [[] for _ in range(n_chunks)]
-    chunk_costs = np.zeros(n_chunks)
-
-    for idx in order:
-        target = np.argmin(chunk_costs)  # worker meno carico finora
-        chunk_ids[target].append(idx)
-        chunk_costs[target] += costs[idx]
-
-    return [intervals.iloc[ids] for ids in chunk_ids if len(ids) > 0]
-
-
-def parallel_plot(plot_fn, bam_path_case, bam_path_control, reference_path, intervals,
-                  CG_only = True, n_workers=4, ram_thr=85, plot_fn_kwargs=None):
-    """Esegue plot_fn a chunk paralleli sul bed, accumulando i risultati grezzi per l'aggregate_* corrispondente."""
-
-    if plot_fn_kwargs is None:
-        plot_fn_kwargs = {}
-
-    chunks  = _make_chunks(intervals, reference_path, n_workers, CG_only)
-    results = []
-
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
-        pending = {}  # future -> (chunk_idx, 'case' | 'control')
-        parsed  = {}  # chunk_idx -> {'case': parsing_res, 'control': parsing_res}
-
-        for chunk_idx, chunk in enumerate(chunks):
-            while psutil.virtual_memory().percent > ram_thr and pending:
-                done, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
-                for fut in done:
-                    _consume_future(fut, pending, parsed, plot_fn, plot_fn_kwargs, results)
-
-            fut_case    = pool.submit(get_meth_from_intervals, bam_path_case, reference_path, chunk, CG_only)
-            fut_control = pool.submit(get_meth_from_intervals, bam_path_control, reference_path, chunk, CG_only)
-            pending[fut_case]    = (chunk_idx, 'case')
-            pending[fut_control] = (chunk_idx, 'control')
-
-        while pending:
-            done, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
-            for fut in done:
-                _consume_future(fut, pending, parsed, plot_fn, plot_fn_kwargs, results)
-
-    return results
-
-
-def _consume_future(fut, pending, parsed, plot_fn, plot_fn_kwargs, results):
-    chunk_idx, role = pending.pop(fut)
-    parsing_res = fut.result()
-
-    parsed.setdefault(chunk_idx, {})[role] = parsing_res
-
-    if 'case' in parsed[chunk_idx] and 'control' in parsed[chunk_idx]:
-        case_mm    = Meth_metrics(None, None)
-        control_mm = Meth_metrics(None, None)
-        case_mm.parsing_res    = parsed[chunk_idx]['case']
-        control_mm.parsing_res = parsed[chunk_idx]['control']
-
-        results.append(plot_fn(case_mm, control_mm, **plot_fn_kwargs))
-        del parsed[chunk_idx]
-
-
-# ── funzioni di aggregate, una per ciascuna funzione di plot compatibile con parallel_plot ──
+# ── funzioni di aggregate, una per ciascuna funzione compatibile con parallelize_MethMetrics ──
 def aggregate_deltabetas_vs_cov(results):
-    # results: lista di (fig, delta_betas, cov) prodotti da parallel_plot su Deltabetas_vs_cov
+    # results: lista di (fig, delta_betas, cov) prodotti da parallelize_MethMetrics su Deltabetas_vs_cov
     delta_betas = np.concatenate([r[1] for r in results])
     cov         = np.concatenate([r[2] for r in results])
 
@@ -388,7 +306,7 @@ def aggregate_deltabetas_vs_cov(results):
 
 def aggregate_plot_1v1(results, plot_entropy=True):
     # results: lista di (fig, case_betas, control_betas, case_entrs, control_entrs, valid_labels)
-    # prodotti da parallel_plot su plot_1v1_methylation; qui si ributtano le fig per chunk
+    # prodotti da parallelize_MethMetrics su plot_1v1_methylation; qui si ributtano le fig per chunk
     # e si rifà un'unica chiamata di plotting sui dati concatenati
     case_betas    = np.concatenate([r[1] for r in results])
     control_betas = np.concatenate([r[2] for r in results])
@@ -412,3 +330,28 @@ def aggregate_plot_1v1(results, plot_entropy=True):
     plt.tight_layout()
 
     return fig, case_betas, control_betas, case_entrs, control_entrs, valid_labels
+
+
+def aggregate_DMRs(results, stat_thr=0.05, correction='fdr_bh'):
+    # results: lista di (delta_betas, case_betas, control_betas, case_covs, control_covs,
+    #                     valid_keys, rejected(None), p_adj(None), pvalues)
+    # prodotti da parallelize_MethMetrics su DMRs con full_out=True, correction=None
+    case_betas    = np.concatenate([r[1] for r in results])
+    control_betas = np.concatenate([r[2] for r in results])
+    valid_keys    = list(chain.from_iterable(r[5] for r in results))
+    pvalues       = np.concatenate([r[8] for r in results])
+
+    rejected, p_adj, _, _ = multipletests(pvalues, alpha=stat_thr, method=correction)
+
+    colors = np.where(rejected, '#2E7D32', 'grey')
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.scatter(control_betas, case_betas, c=colors, s=60, zorder=3)
+    ax.plot([0, 1], [0, 1], color='black', lw=1, ls='--', zorder=1)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_xlabel('Control beta')
+    ax.set_ylabel('Case beta')
+    ax.set_title(f'DMRs ({correction}, thr={stat_thr})')
+
+    return fig, case_betas, control_betas, valid_keys, rejected, p_adj, pvalues
