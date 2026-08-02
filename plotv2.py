@@ -6,6 +6,9 @@ import warnings
 from itertools import chain
 from statsmodels.stats.multitest import multipletests
 from meth_stats import DMRs
+from scipy.spatial.distance import pdist, squareform
+import pandas as pd
+
 
 
 def binarize(mat, thr=217):
@@ -355,3 +358,54 @@ def aggregate_DMRs(results, stat_thr=0.05, correction='fdr_bh'):
     ax.set_title(f'DMRs ({correction}, thr={stat_thr})')
 
     return fig, case_betas, control_betas, valid_keys, rejected, p_adj, pvalues
+
+def k_nn_distances(metrics : Meth_metrics | Interval_infos, distance : str, min_samples : int = 4, bin_id : str | None = None):
+
+    k = min_samples
+    k_nn_dist = []
+
+    if isinstance(metrics, Interval_infos):
+        old_metrics = metrics
+        metrics = Meth_metrics(bam_path='foo', reference_path='foo', intervals=pd.DataFrane())
+        bin_id = bin_id if bin_id is not None else 'unnamed_bin'
+        metrics.parsing_res = {bin_id : old_metrics}
+        del old_metrics
+
+    for interval_id, interval in metrics.parsing_res.items():
+
+        if not interval.cg_only:
+            warnings.warn("Interval " + interval_id + "skipped, computation for fwd rev aggregated "
+            "distances outside CG context is not implemented yet")
+
+            continue
+
+        else:
+            assert interval.meth_fwd.shape == interval.meth_rev.shape
+
+            X = np.vstack([interval.meth_fwd.toarray(), interval.meth_rev.toarray()])
+            D = squareform(pdist(X, metric=distance))
+            D_sorted = np.sort(D, axis=1)[:, 1:k+1]
+            k_dist_sorted = np.sort(D_sorted[:, -1])
+
+            k_nn_dist.append(k_dist_sorted)
+
+    k_nn_dist = np.concatenate(k_nn_dist)
+
+    return k_nn_dist.tolist()
+
+
+def plot_k_nn_distances(results, distance : str, min_samples : int = 4):
+    # results: lista di k_nn_dist (liste) prodotti da parallelize_MethMetrics su k_nn_distances
+    k_nn_dist = np.sort(np.concatenate([np.asarray(r) for r in results]))
+
+    fig, ax = plt.subplots()
+    ax.plot(np.arange(len(k_nn_dist)), k_nn_dist, color='blue', lw=1.5)
+    ax.set_xlabel('Punti ordinati')
+    ax.set_ylabel(f'{min_samples}-esima distanza ({distance})')
+    ax.set_title('K-distance plot')
+    plt.tight_layout()
+
+    return fig, k_nn_dist.tolist()
+
+
+

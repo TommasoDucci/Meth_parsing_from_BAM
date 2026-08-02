@@ -81,4 +81,6 @@ def DMRs(case, control, correction = 'fdr_bh', full_out = False ,keys = None, st
     else:
         return delta_betas, case_covs, control_covs, valid_keys, rejected, p_adj, pvalues
 
+
+#def cluster_reads 
     

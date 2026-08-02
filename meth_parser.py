@@ -292,7 +292,7 @@ class Meth_metrics:
         self.bam_path       = bam_path
         self.reference_path = reference_path
         self.intervals      = intervals
-        self.parsing_res    = None  # {interval_id: Interval_metrics}
+        self.parsing_res    = None  # {interval_id: Interval_infos}
 
     def _parse_bam(self):
         self.parsing_res = get_meth_from_intervals(
