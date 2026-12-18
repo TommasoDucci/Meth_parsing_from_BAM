@@ -84,6 +84,11 @@ class Interval_infos:
     pos_fwd  : list    # C reference positions (column order for meth_fwd)
     pos_rev  : list    # G reference positions (column order for meth_rev)
     cg_only : bool
+    # mods: 'm' -> meth_* = 5mC ; 'h' -> meth_* = 5hmC ; 'mh' -> meth_* = 5mC, hmeth_* = 5hmC
+    # nel caso 'mh' le righe di meth_* e hmeth_* corrispondono alle stesse read
+    mods     : str    = 'm'
+    hmeth_fwd: object = None  # CSC (n_fwd_reads x n_C_positions), uint16, solo se mods == 'mh'
+    hmeth_rev: object = None  # CSC (n_rev_reads x n_G_positions), uint16, solo se mods == 'mh'
 
     def _get_metrics(self, aggregate = False, entropy=True, window=10, thr=217):
 
@@ -157,37 +162,46 @@ class Interval_infos:
 
 
 
-def get_meth_metrics(segment, mod_pos_index):
+VALID_MODS = ('m', 'h', 'mh')
+
+
+def _check_mods(mods):
+    if mods not in VALID_MODS:
+        raise ValueError(f"mods must be one of {VALID_MODS}, got {mods!r}")
+
+
+def get_meth_metrics(segment, mod_pos_index, mods='m'):
     """
-    Return 5mC probabilities for every position in mod_pos_index
-    covered by this read.
+    Return modification probabilities (5mC 'm' and/or 5hmC 'h') for every
+    position in mod_pos_index covered by this read.
 
     mod_pos_index : dict {ref_position -> column_index}
+    mods          : 'm' (5mC), 'h' (5hmC) or 'mh' (both)
 
     Returns
     -------
-    values   : list[int]  probabilities 0-255 (0 = implicit canonical)
-    col_idxs : list[int]  matching column indices
-
-    An entry is created for every covered position, including those
-    with prob=0 (implicit canonical). The caller uses a separate
-    coverage matrix to distinguish covered-but-canonical from not-covered.
+    values   : list[int] if mods is a single code, else dict {code: list[int]}
+               probabilities 1-255, 256 = covered but no explicit call (implicit canonical)
+    col_idxs : list[int]  matching column indices (shared by all codes)
     """
+    _check_mods(mods)
+    codes = tuple(mods)
+
     try:
-        mods = segment.modified_bases
+        mods_dict = segment.modified_bases
     except Exception:
-        mods = None
-    if mods is None:
-        return [], []
+        mods_dict = None
+    if mods_dict is None:
+        return ([] if len(codes) == 1 else {c: [] for c in codes}), []
 
-    # build query_pos -> explicit 5mC probability
-    query_to_prob = {}
-    for mod_k, mod_v in mods.items():
-        if mod_k[2] == 'm':  # 5mC
+    # build query_pos -> explicit probability, separately for each requested code
+    query_to_prob = {c: {} for c in codes}
+    for mod_k, mod_v in mods_dict.items():
+        if mod_k[2] in query_to_prob:
             for qpos, prob in mod_v:
-                query_to_prob[qpos] = prob
+                query_to_prob[mod_k[2]][qpos] = prob
 
-    values   = []
+    values   = {c: [] for c in codes}
     col_idxs = []
 
     # single pass through aligned pairs — O(read_length) with O(1) dict lookups
@@ -197,12 +211,15 @@ def get_meth_metrics(segment, mod_pos_index):
         col_idx = mod_pos_index.get(rpos)
         if col_idx is None:
             continue  # outside region of interest
-        values.append(query_to_prob.get(qpos, 256))  # considero gli zero impliciti 
-        col_idxs.append(col_idx)                     #come overflow e mappo su 256
+        for c in codes:
+            values[c].append(query_to_prob[c].get(qpos, 256))  # zeri impliciti mappati su 256
+        col_idxs.append(col_idx)
 
+    if len(codes) == 1:
+        return values[codes[0]], col_idxs
     return values, col_idxs
 
-def get_meth_from_intervals(bam_path, reference_path, intervals, CG_only = True):
+def get_meth_from_intervals(bam_path, reference_path, intervals, CG_only = True, mods = 'm'):
     """
     Build per-read methylation matrices for forward and reverse reads separately.
 
@@ -210,9 +227,14 @@ def get_meth_from_intervals(bam_path, reference_path, intervals, CG_only = True)
     -------
     {interval_id: Interval_metrics}
 
-    Values 1-255 are methylation probabilities; 256 = covered but canonical.
+    Values 1-255 are modification probabilities; 256 = covered but canonical.
     Structural zeros (absent entries) = position not covered by the read.
+
+    mods : 'm' -> meth_* = 5mC ; 'h' -> meth_* = 5hmC ;
+           'mh' -> meth_* = 5mC and hmeth_* = 5hmC (same rows = same reads)
     """
+    _check_mods(mods)
+    codes = tuple(mods)
     bam_file  = pysam.AlignmentFile(bam_path, 'rb')
     reference = pysam.Fastafile(reference_path)
 
@@ -242,8 +264,10 @@ def get_meth_from_intervals(bam_path, reference_path, intervals, CG_only = True)
         n_col_fwd = len(fwd_mod_pos)
         n_col_rev = len(rev_mod_pos)
 
-        meth_vals_fwd, meth_rows_fwd, meth_cols_fwd = [], [], []
-        meth_vals_rev, meth_rows_rev, meth_cols_rev = [], [], []
+        vals_fwd = {c: [] for c in codes}
+        vals_rev = {c: [] for c in codes}
+        rows_fwd, cols_fwd = [], []
+        rows_rev, cols_rev = [], []
 
         row_fwd = 0
         row_rev = 0
@@ -253,32 +277,41 @@ def get_meth_from_intervals(bam_path, reference_path, intervals, CG_only = True)
                 continue
 
             if not read.is_reverse:
-                vals, cols = get_meth_metrics(read, fwd_pos_index)
+                vals, cols = get_meth_metrics(read, fwd_pos_index, mods)
                 if cols:
-                    meth_vals_fwd.extend(vals)
-                    meth_rows_fwd.extend([row_fwd] * len(cols))
-                    meth_cols_fwd.extend(cols)
+                    vals = vals if len(codes) > 1 else {codes[0]: vals}
+                    for c in codes:
+                        vals_fwd[c].extend(vals[c])
+                    rows_fwd.extend([row_fwd] * len(cols))
+                    cols_fwd.extend(cols)
                 row_fwd += 1
             else:
-                vals, cols = get_meth_metrics(read, rev_pos_index)
+                vals, cols = get_meth_metrics(read, rev_pos_index, mods)
                 if cols:
-                    meth_vals_rev.extend(vals)
-                    meth_rows_rev.extend([row_rev] * len(cols))
-                    meth_cols_rev.extend(cols)
+                    vals = vals if len(codes) > 1 else {codes[0]: vals}
+                    for c in codes:
+                        vals_rev[c].extend(vals[c])
+                    rows_rev.extend([row_rev] * len(cols))
+                    cols_rev.extend(cols)
                 row_rev += 1
 
-        meth_fwd = coo_matrix((meth_vals_fwd, (meth_rows_fwd, meth_cols_fwd)),
-                              shape=(row_fwd, n_col_fwd), dtype=np.uint16).tocsc()
-        meth_rev = coo_matrix((meth_vals_rev, (meth_rows_rev, meth_cols_rev)),
-                              shape=(row_rev, n_col_rev), dtype=np.uint16).tocsc()
+        mats_fwd = {c: coo_matrix((vals_fwd[c], (rows_fwd, cols_fwd)),
+                                  shape=(row_fwd, n_col_fwd), dtype=np.uint16).tocsc()
+                    for c in codes}
+        mats_rev = {c: coo_matrix((vals_rev[c], (rows_rev, cols_rev)),
+                                  shape=(row_rev, n_col_rev), dtype=np.uint16).tocsc()
+                    for c in codes}
 
         interval_id = f"{chrom}_{start}_{end}"
         results[interval_id] = Interval_infos(
-            meth_fwd = meth_fwd,
-            meth_rev = meth_rev,
-            pos_fwd  = fwd_mod_pos,
-            pos_rev  = rev_mod_pos,
-            cg_only = CG_only
+            meth_fwd  = mats_fwd[codes[0]],
+            meth_rev  = mats_rev[codes[0]],
+            pos_fwd   = fwd_mod_pos,
+            pos_rev   = rev_mod_pos,
+            cg_only   = CG_only,
+            mods      = mods,
+            hmeth_fwd = mats_fwd['h'] if mods == 'mh' else None,
+            hmeth_rev = mats_rev['h'] if mods == 'mh' else None,
         )
 
     bam_file.close()
@@ -288,15 +321,19 @@ def get_meth_from_intervals(bam_path, reference_path, intervals, CG_only = True)
 
 
 class Meth_metrics:
-    def __init__(self, bam_path, reference_path, intervals=None):
+    def __init__(self, bam_path, reference_path, intervals=None, CG_only=True, mods='m'):
+        _check_mods(mods)
         self.bam_path       = bam_path
         self.reference_path = reference_path
         self.intervals      = intervals
+        self.CG_only        = CG_only
+        self.mods           = mods
         self.parsing_res    = None  # {interval_id: Interval_infos}
 
     def _parse_bam(self):
         self.parsing_res = get_meth_from_intervals(
-            self.bam_path, self.reference_path, self.intervals
+            self.bam_path, self.reference_path, self.intervals,
+            CG_only=self.CG_only, mods=self.mods
         )
     def _get_intervals_metrics(self,aggregate = False, entropy=True, window=10, thr=217):
         metrics = {}
@@ -378,7 +415,7 @@ def _make_chunks(intervals, reference_path, n_chunks, CG_only):
 
 
 def parallelize_MethMetrics(fn, bam_path_case, bam_path_control, reference_path, intervals,
-                             CG_only = True, n_workers=4, ram_thr=85, fn_kwargs=None):
+                             CG_only = True, n_workers=4, ram_thr=85, fn_kwargs=None, mods='m'):
     """Esegue fn(case, control) a chunk paralleli sul bed, accumulando i risultati grezzi per l'aggregate corrispondente."""
 
     if fn_kwargs is None:
@@ -397,8 +434,8 @@ def parallelize_MethMetrics(fn, bam_path_case, bam_path_control, reference_path,
                 for fut in done:
                     _consume_future(fut, pending, parsed, fn, fn_kwargs, results)
 
-            fut_case    = pool.submit(get_meth_from_intervals, bam_path_case, reference_path, chunk, CG_only)
-            fut_control = pool.submit(get_meth_from_intervals, bam_path_control, reference_path, chunk, CG_only)
+            fut_case    = pool.submit(get_meth_from_intervals, bam_path_case, reference_path, chunk, CG_only, mods)
+            fut_control = pool.submit(get_meth_from_intervals, bam_path_control, reference_path, chunk, CG_only, mods)
             pending[fut_case]    = (chunk_idx, 'case')
             pending[fut_control] = (chunk_idx, 'control')
 
